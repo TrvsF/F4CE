@@ -29,12 +29,17 @@ internal partial class OAudioPlayback
 				return 0f;
 			}
 
-			return (float)Math.Clamp(PlaybackStopwatch.Elapsed.TotalSeconds / CachedTotalDuration.TotalSeconds, 0f, 1f);
+			return (float)Math.Clamp((PlaybackStartOffset + PlaybackStopwatch.Elapsed).TotalSeconds / CachedTotalDuration.TotalSeconds, 0f, 1f);
 		}
 	}
 
 	private readonly Stopwatch PlaybackStopwatch = new();
 	private TimeSpan CachedTotalDuration = TimeSpan.Zero;
+	private TimeSpan PlaybackStartOffset = TimeSpan.Zero; // where on the timeline it started playing from (clicking the bar starts it part way)
+
+	// Starting, stopping, and a stop finishing on the device's own thread take turns through this, so a playback
+	// that's still finishing stopping can't undo the one that replaced it (see OnPlaybackStopped).
+	private readonly object PlaybackLock = new();
 
 	private WaveInEvent WaveIn;
 	private WaveFileWriter Writer;
@@ -133,7 +138,11 @@ internal partial class OAudioPlayback
 	private OSampleProviderOne OProvider;
 	public bool IsInputValid { get => OProvider != null && !OProvider.IsExpressionValid; }
 
-	public void StartPlayback()
+	public void StartPlayback() => StartPlayback(TimeSpan.Zero);
+
+	// Plays this and its kids from From on its timeline: 0 for Play, where it was clicked for a click on the main
+	// bar. Starting again while it's playing just moves it there.
+	public void StartPlayback(TimeSpan From)
 	{
 		if (MemoryStream.Length == 0 && Children.Count == 0)
 		{
@@ -143,7 +152,62 @@ internal partial class OAudioPlayback
 
 		StopPlayback();
 
+		if (From < TimeSpan.Zero)
+		{
+			From = TimeSpan.Zero;
+		}
+
 		List<IDisposable> Disposables = new();
+		ISampleProvider FinalProvider = BuildPlayback(From, Disposables, out OSampleProviderOne OwnProvider, out var KidProviders);
+
+		if (FinalProvider == null)
+		{
+			Console.WriteLine("Nothing to play!");
+			return;
+		}
+
+		WaveOutEvent Device = new();
+		Device.Init(FinalProvider);
+		TimeSpan TotalDuration = GetTotalDuration();
+
+		Device.PlaybackStopped += (Sender, Args) =>
+		{
+			foreach (IDisposable Disposable in Disposables)
+			{
+				Disposable.Dispose();
+			}
+
+			OnPlaybackStopped(Device, Args);
+		};
+
+		// all handed over at once, and started in here too, so its stop can't be handled before this is set up
+		lock (PlaybackLock)
+		{
+			WaveOut = Device;
+			OProvider = OwnProvider;
+
+			foreach (var (Kid, KidProvider) in KidProviders)
+			{
+				Kid.OProvider = KidProvider;
+				Kid.IsPlaying = true;
+			}
+
+			CachedTotalDuration = TotalDuration;
+			PlaybackStartOffset = From;
+
+			Device.Play();
+			PlaybackStopwatch.Restart();
+			IsPlaying = true;
+		}
+	}
+
+	// The mix StartPlayback plays: this playback's own audio and its kids, each where it goes on the timeline,
+	// starting From into it. Null if there's nothing to play. Doesn't touch this playback's state; the
+	// providers come back out for StartPlayback to hand over.
+	private ISampleProvider BuildPlayback(TimeSpan From, List<IDisposable> Disposables, out OSampleProviderOne OwnProvider, out List<(OAudioPlayback Kid, OSampleProviderOne Provider)> KidProviders)
+	{
+		OwnProvider = null;
+		KidProviders = new();
 		List<ISampleProvider> MixInputs = new();
 
 		if (MemoryStream.Length > 0)
@@ -155,7 +219,7 @@ internal partial class OAudioPlayback
 
 			ISampleProvider Provider = PlaybackReader.ToSampleProvider();
 
-			OProvider = new OSampleProviderOne(Provider)
+			OwnProvider = new OSampleProviderOne(Provider)
 			{
 				PlaybackSettings = PlaybackSettings,
 			};
@@ -163,8 +227,7 @@ internal partial class OAudioPlayback
 			Disposables.Add(PlaybackReader);
 			Disposables.Add(PlaybackStream);
 
-			TimeSpan OwnDelay = OwnStartDelay;
-			MixInputs.Add(OwnDelay > TimeSpan.Zero ? new OffsetSampleProvider(OProvider) { DelayBy = OwnDelay } : OProvider);
+			MixInputs.Add(LineUp(OwnProvider, OwnStartDelay, From));
 		}
 
 		foreach (var (Child, EmplaceTime) in Children)
@@ -182,73 +245,85 @@ internal partial class OAudioPlayback
 
 			ISampleProvider ChildSampleProvider = ChildReader.ToSampleProvider();
 
-			Child.OProvider = new OSampleProviderOne(ChildSampleProvider)
+			OSampleProviderOne ChildProvider = new(ChildSampleProvider)
 			{
 				PlaybackSettings = Child.PlaybackSettings,
 			};
 
-			ISampleProvider PositionedProvider = EmplaceTime > TimeSpan.Zero
-				? new OffsetSampleProvider(Child.OProvider) { DelayBy = EmplaceTime }
-				: Child.OProvider;
-
-			Child.IsPlaying = true;
-
 			Disposables.Add(ChildReader);
 			Disposables.Add(ChildStream);
-			MixInputs.Add(PositionedProvider);
+			KidProviders.Add((Child, ChildProvider));
+			MixInputs.Add(LineUp(ChildProvider, EmplaceTime, From));
 		}
 
 		if (MixInputs.Count == 0)
 		{
-			Console.WriteLine("Nothing to play!");
-			return;
+			return null;
 		}
 
-		ISampleProvider FinalProvider = MixInputs.Count == 1
+		return MixInputs.Count == 1
 			? MixInputs[0]
 			: new MixingSampleProvider(MixInputs) { ReadFully = false };
+	}
 
-		WaveOut = new WaveOutEvent();
-		WaveOut.Init(FinalProvider);
-		CachedTotalDuration = GetTotalDuration();
+	// Fits audio that starts At on the timeline into a mix that starts From: held back if it starts later, or
+	// already part way through if it started before. Counted in whole frames the way OffsetSampleProvider counts
+	// a delay, so playing from part way lines up exactly as playing from the start does.
+	private static ISampleProvider LineUp(OSampleProviderOne Provider, TimeSpan At, TimeSpan From)
+	{
+		WaveFormat Format = Provider.WaveFormat;
+		long AtFrames = (long) (At.TotalSeconds * Format.SampleRate);
+		long FromFrames = (long) (From.TotalSeconds * Format.SampleRate);
 
-		WaveOut.PlaybackStopped += (Sender, Args) =>
+		if (AtFrames >= FromFrames)
 		{
-			foreach (IDisposable Disposable in Disposables)
-			{
-				Disposable.Dispose();
-			}
+			long DelayFrames = AtFrames - FromFrames;
+			return DelayFrames > 0 ? new OffsetSampleProvider(Provider) { DelayBySamples = (int) (DelayFrames * Format.Channels) } : Provider;
+		}
 
-			OnPlaybackStopped(Sender, Args);
-		};
-
-		WaveOut.Play();
-		PlaybackStopwatch.Restart();
-		IsPlaying = true;
+		Provider.SkipOutput((FromFrames - AtFrames) * Format.Channels);
+		return Provider;
 	}
 
 	public void StopPlayback()
 	{
-		if (!IsPlaying) return;
-		WaveOut?.Stop();
+		lock (PlaybackLock)
+		{
+			if (!IsPlaying) return;
+			WaveOut?.Stop();
+		}
 	}
 
-	private void OnPlaybackStopped(object Sender, StoppedEventArgs Args)
+	// Runs on the device's own thread once it's stopped, which can be a moment after StopPlayback.
+	private void OnPlaybackStopped(WaveOutEvent Device, StoppedEventArgs Args)
 	{
-		Reader?.Dispose();
-		Reader = null;
-
-		WaveOut = null;
-
-		OProvider = null;
-		IsPlaying = false;
-		CachedTotalDuration = TimeSpan.Zero;
-		PlaybackStopwatch.Stop();
-
-		foreach (var (Child, _) in Children)
+		lock (PlaybackLock)
 		{
-			Child.OProvider = null;
-			Child.IsPlaying = false;
+			// it's finished with, so close it now rather than leaving that to the garbage collector
+			Device.Dispose();
+
+			// started again (from somewhere else on the bar) before this finished stopping: the new playback has
+			// already taken over, so leave it be
+			if (!ReferenceEquals(WaveOut, Device))
+			{
+				return;
+			}
+
+			Reader?.Dispose();
+			Reader = null;
+
+			WaveOut = null;
+
+			OProvider = null;
+			IsPlaying = false;
+			CachedTotalDuration = TimeSpan.Zero;
+			PlaybackStopwatch.Stop();
+
+			foreach (var (Child, _) in Children)
+			{
+				Child.OProvider = null;
+				Child.IsPlaying = false;
+			}
 		}
 	}
 
@@ -267,6 +342,7 @@ internal partial class OAudioPlayback
 
 	private TimeSpan GetBaseDuration()
 	{
+		// don't move the stream's position while the recorder is still writing to it
 		if (MemoryStream.Length == 0 || IsRecording)
 		{
 			return TimeSpan.Zero;
@@ -307,9 +383,16 @@ internal partial class OAudioPlayback
 		return Latest;
 	}
 
+	// A top-level playback with its START trimmed keeps its audio where it is on the timeline, lined up with
+	// its kids, by starting it late (the trimmed bit is just silent until T-RIM cuts it). Kids get the same by
+	// moving when their start is trimmed, and a kid window plays as before.
 	private TimeSpan OwnStartDelay => IsChild ? TimeSpan.Zero : TimeSpan.FromSeconds(GetTrimWindow().From);
+
+	// source samples (the units TrimStart/TrimEnd are in) per second of timeline
 	private double TrimUnitsPerSecond => PlaybackManager.BitRate * (double) PlaybackSettings.PlaybackSpeed;
 
+	// The part of this playback's own recording that plays after its START/E.N.D. trim, in seconds of
+	// timeline from the start of the recording, plus the recording's untrimmed length.
 	private (double From, double To, double Length) GetTrimWindow()
 	{
 		double Length = GetBaseDuration().TotalSeconds;
@@ -318,6 +401,8 @@ internal partial class OAudioPlayback
 		return (From, To, Length);
 	}
 
+	// Sets the START/E.N.D. trim from seconds of timeline. The audio itself isn't touched, so a trim can be
+	// dragged back out again later (T-RIM is what actually cuts the audio).
 	private void SetTrimWindow(double From, double To)
 	{
 		double Length = GetBaseDuration().TotalSeconds;
@@ -331,7 +416,8 @@ internal partial class OAudioPlayback
 	public event Action StopPlayingRecording;
 	public bool IsChild { get; set; } = false;
 
-	private readonly List<(OAudioPlayback Playback, TimeSpan EmplaceTime)> Children = new();
+	// not readonly: LoadCopyOf swaps in a whole new list (see there for why)
+	private List<(OAudioPlayback Playback, TimeSpan EmplaceTime)> Children = new();
 	public IReadOnlyList<(OAudioPlayback Playback, TimeSpan EmplaceTime)> GetChildren() => Children;
 
 	// whether Target is one of this playback's kids, or one of their kids, and so on
@@ -424,6 +510,7 @@ internal partial class OAudioPlayback
 	{
 		int AudioLength = Br.ReadInt32();
 
+		// so a damaged or half copied file is turned down rather than trying to load more wave than there is
 		long BytesLeft = Br.BaseStream.Length - Br.BaseStream.Position;
 		if (AudioLength < 0 || AudioLength > BytesLeft)
 		{

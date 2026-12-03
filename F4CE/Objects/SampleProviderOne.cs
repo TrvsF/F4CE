@@ -23,6 +23,54 @@ internal partial class OSampleProviderOne : ISampleProvider
 
 	public int Read(float[] Buffer, int Offset, int Count)
 	{
+		int Read = ReadUnprocessed(Buffer, Offset, Count);
+
+		if (PlaybackSettings.Raw)
+		{
+			return Read;
+		}
+
+		return ProcessBuffer(Buffer, Offset, Read);
+	}
+
+	// Moves on by Samples of output exactly as reading them would, but without working them out: no wave
+	// expression (by far the slowest part), pan or volume, just t and the pan moving on as they would. So a
+	// playback started part way through starts straight away and carries on just as if it had played from the
+	// start. Stops early if the audio runs out first.
+	public void SkipOutput(long Samples)
+	{
+		float[] Scratch = new float[8192];
+		float SampleRate = WaveFormat.SampleRate;
+
+		// worked out once rather than every frame as ProcessBuffer does (the same values: settings can't change
+		// while this runs, it's on the UI thread)
+		double PhaseStep = 1.0 / SampleRate;
+		float PanStep = PlaybackSettings.PanSpeed / SampleRate;
+
+		while (Samples > 0)
+		{
+			int Read = ReadUnprocessed(Scratch, 0, (int) Math.Min(Scratch.Length, Samples));
+			if (Read == 0)
+			{
+				break;
+			}
+
+			// Read only moves these on when it processes (not Raw)
+			if (!PlaybackSettings.Raw)
+			{
+				for (int ReadIndex = 0; ReadIndex < Read; ReadIndex += 2)
+				{
+					StepPhases(PhaseStep, PanStep);
+				}
+			}
+
+			Samples -= Read;
+		}
+	}
+
+	// the recording after its START/E.N.D. trim and at its playback speed, before the wave expression, pan and volumes
+	private int ReadUnprocessed(float[] Buffer, int Offset, int Count)
+	{
 		long TrimStart = AlignedTrimStart;
 		long TrimEnd = AlignedTrimEnd;
 
@@ -65,16 +113,17 @@ internal partial class OSampleProviderOne : ISampleProvider
 			Read = ReadWithPlaybackSpeed(Buffer, Offset, Count);
 		}
 
-		if (PlaybackSettings.Raw)
-		{
-			return Read;
-		}
-
-		return ProcessBuffer(Buffer, Offset, Read);
+		return Read;
 	}
 
 	private bool FillSpeedBuffer(int MinimumSamples)
 	{
+		// enough already buffered, as for most frames: nothing to read, so no need to move it all up to the front
+		if (SpeedBufferCount >= MinimumSamples)
+		{
+			return true;
+		}
+
 		CompactSpeedBuffer();
 
 		while (SpeedBufferCount < MinimumSamples)
@@ -136,13 +185,22 @@ internal partial class OSampleProviderOne : ISampleProvider
 			Buffer[Offset + ReadIndex] = Sample * LeftGain * PlaybackSettings.Loudness * PlaybackSettings.LeftLoundness;
 			Buffer[Offset + ReadIndex + 1] = Sample * RightGain * PlaybackSettings.Loudness * PlaybackSettings.RightLoundness;
 
-			Phase += 1.0 / SampleRate;
-
-			PanPhase += PlaybackSettings.PanSpeed / SampleRate;
-			PanPhase -= MathF.Floor(PanPhase);
+			StepPhases(1.0 / SampleRate, PlaybackSettings.PanSpeed / SampleRate);
 		}
 
 		return Read;
+	}
+
+	// moves t (for the wave expression) and the pan on by one frame; SkipOutput uses it too, so the two can't drift apart
+	private void StepPhases(double PhaseStep, float PanStep)
+	{
+		Phase += PhaseStep;
+
+		PanPhase += PanStep;
+		if (PanPhase >= 1f || PanPhase < 0f)
+		{
+			PanPhase -= MathF.Floor(PanPhase); // back into 0..1 (in there, Floor is 0 and this would change nothing)
+		}
 	}
 
 	private long SourcePosition;

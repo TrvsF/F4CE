@@ -21,9 +21,11 @@ internal class PlaybackManager
 	public static readonly List<OAudioPlayback> ActivePlaybacks = new();
 	public static readonly List<OAudioPlayback> StoredPlaybacks = new();
 
+	// every saved playback is its own file in here, so single playbacks can be copied between machines
 	public static readonly string SaveFolder = Path.Combine(AppContext.BaseDirectory, "playbacks");
 	public const string SaveFileExtension = ".f4ce";
 
+	// older builds kept all the saved playbacks in this one file, see ConvertLegacySaveFile
 	private static readonly string LegacySavePath = Path.Combine(AppContext.BaseDirectory, "playbacks.bin");
 
 	public static void RefreshPlaybacks()
@@ -36,9 +38,13 @@ internal class PlaybackManager
 	public static readonly JsonSerializerOptions JsonOptions = new() { IncludeFields = true };
 	private const int LegacySerializationVersion = 1;
 
+	// A playback file is "F4CE", the file format version, then the playback exactly as WritePlayback writes it:
+	// its wave, all its settings, and its kids (each with their own wave, settings, kids and place in time).
 	private static ReadOnlySpan<byte> SaveFileMagic => "F4CE"u8;
 	private const int SaveFileVersion = 1;
 
+	// Saves a copy of the playback as it is right now (so clearing or changing it afterwards can't touch the
+	// save) to a new file named after when it was saved, and adds the copy to the saved list.
 	public static void SaveCopyOf(OAudioPlayback Playback)
 	{
 		OAudioPlayback Saved = Playback.Duplicate();
@@ -62,6 +68,7 @@ internal class PlaybackManager
 		}
 	}
 
+	// Takes the playback off the saved list and deletes its file.
 	public static void DeleteSavedPlayback(OAudioPlayback Playback)
 	{
 		if (Playback.SaveFile != null)
@@ -72,6 +79,7 @@ internal class PlaybackManager
 			}
 			catch (Exception Ex)
 			{
+				// left on the list, so the list still matches what's in the folder
 				Console.WriteLine($"Couldn't delete {Path.GetFileName(Playback.SaveFile)}: {Ex.Message}");
 				return;
 			}
@@ -81,6 +89,9 @@ internal class PlaybackManager
 		StoredPlaybacks.Remove(Playback);
 	}
 
+	// (Re)loads every playback file in the save folder, in file name order, so oldest first as they're named
+	// after when they were saved. A file that can't be read (half copied, not a playback, or from a newer
+	// F4CE) is skipped, so one bad file can't stop F4CE starting.
 	public static void LoadSavedPlaybacks()
 	{
 		foreach (OAudioPlayback Old in StoredPlaybacks)
@@ -128,6 +139,11 @@ internal class PlaybackManager
 		}
 	}
 
+	// Older builds kept every saved playback in one playbacks.bin, written when F4CE closed. This splits it
+	// into one playback file each, named after when the .bin was last saved (so they come before anything
+	// saved from now on) and numbered so they keep their order. Then the .bin is renamed playbacks.bin.old,
+	// so this only happens once and the original is still there just in case. If anything goes wrong the .bin
+	// is left where it is and it's tried again next start, skipping playbacks already in their own file.
 	public static void ConvertLegacySaveFile()
 	{
 		if (!File.Exists(LegacySavePath))
@@ -165,6 +181,7 @@ internal class PlaybackManager
 
 			for (int Index = 0; Index < Count; ++Index)
 			{
+				// one at a time, so the whole .bin never has to be in memory at once
 				using OAudioPlayback Playback = new()
 				{
 					IsChild = false,
@@ -176,7 +193,7 @@ internal class PlaybackManager
 
 				if (File.Exists(FilePath))
 				{
-					continue;
+					continue; // converted on an earlier try
 				}
 
 				try
@@ -215,6 +232,8 @@ internal class PlaybackManager
 		}
 	}
 
+	// Writes to a temporary file and then renames it, so a crash or a full disk part way through can't leave a
+	// half written playback file behind (a leftover .tmp is ignored).
 	private static void WritePlaybackFile(OAudioPlayback Playback, string FilePath)
 	{
 		string TempPath = FilePath + ".tmp";
@@ -283,6 +302,7 @@ internal class PlaybackManager
 		return Playback;
 	}
 
+	// Folder\Name + Extension, or Name_2 + Extension, Name_3... if that's taken
 	private static string MakeUniquePath(string Folder, string Name, string Extension)
 	{
 		string FilePath = Path.Combine(Folder, Name + Extension);

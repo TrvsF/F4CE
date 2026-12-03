@@ -44,6 +44,7 @@ internal partial class OAudioPlayback
 
 	private EKidDrag MainDragMode = EKidDrag.Move;
 	private bool MainWasDragged = false;
+	private bool MainPressMoved = false; // a press in the middle of the main bar that turned into a drag, so it isn't a click to play
 	private double MainDragFrom0, MainDragTo0, MainDragLength0; // the main bar as it was when the press started
 	private double MainDragFrom, MainDragTo; // where the drag has got to
 
@@ -105,8 +106,12 @@ internal partial class OAudioPlayback
 
 				ImGui.SameLine();
 
+				// the MP3 dropdown and the saved playback one share the rest of the line
+				float LoadComboWidth = MathF.Max((ImGui.GetContentRegionAvail().X - ImGui.GetStyle().ItemSpacing.X) / 2f, 120f);
+
 				string PreviewLabel = SMp3SelectedIndex >= 0 && SMp3SelectedIndex < SMp3FilePaths.Count ? Path.GetFileNameWithoutExtension(SMp3FilePaths[SMp3SelectedIndex]) : SMp3FilePaths.Count > 0 ? "Select MP3..." : "(no files found)";
 
+				ImGui.SetNextItemWidth(LoadComboWidth);
 				if (ImGui.BeginCombo("##Mp3ImportCombo", PreviewLabel))
 				{
 					for (int Mp3Index = 0; Mp3Index < SMp3FilePaths.Count; Mp3Index++)
@@ -124,6 +129,28 @@ internal partial class OAudioPlayback
 						if (IsSelected)
 						{
 							ImGui.SetItemDefaultFocus();
+						}
+					}
+
+					ImGui.EndCombo();
+				}
+
+				ImGui.SameLine();
+				ImGui.SetNextItemWidth(LoadComboWidth);
+				string SavedPreviewLabel = PlaybackManager.StoredPlaybacks.Count > 0 ? "Load saved playback..." : "(no saved playbacks)";
+
+				if (ImGui.BeginCombo("##LoadSavedCombo", SavedPreviewLabel))
+				{
+					// newest first, like the saved list under the tracks
+					for (int SavedIndex = PlaybackManager.StoredPlaybacks.Count - 1; SavedIndex >= 0; --SavedIndex)
+					{
+						// shows the save's file name; the ## part keeps each entry's ImGui ID unique whatever it's called
+						var SavedPlayback = PlaybackManager.StoredPlaybacks[SavedIndex];
+						if (ImGui.Selectable($"{SavedPlayback}##{SavedPlayback.ImGuiD}"))
+						{
+							// a copy of its audio, settings and kids, so changing or clearing the track can't touch the save
+							LoadCopyOf(SavedPlayback);
+							Console.WriteLine($"Loaded saved playback: {SavedPlayback}");
 						}
 					}
 
@@ -497,6 +524,7 @@ internal partial class OAudioPlayback
 
 	// A top-level playback's own audio on its timeline: the part that plays is solid, the trimmed-off part
 	// faded, and dragging either end sets its START/E.N.D. (non-destructive, T-RIM makes it permanent).
+	// Clicking anywhere else on the solid part plays from there.
 	private void DrawMainBar(ImDrawListPtr DrawList, Vector2 Origin, uint MainColour)
 	{
 		var (From, To, Length) = GetTrimWindow();
@@ -504,7 +532,7 @@ internal partial class OAudioPlayback
 		var BarPos = new Vector2(Origin.X + PixelsPerSecond * (float) From, Origin.Y);
 		var BarSize = new Vector2(MathF.Max(PixelsPerSecond * (float) (To - From), 1f), MainHeight);
 		ImGui.SetCursorScreenPos(BarPos);
-		ImGui.InvisibleButton("##mainbar", BarSize);
+		bool Clicked = ImGui.InvisibleButton("##mainbar", BarSize);
 		bool IsHovered = ImGui.IsItemHovered();
 		bool IsActive = ImGui.IsItemActive();
 		bool JustPressed = ImGui.IsItemActivated();
@@ -514,12 +542,13 @@ internal partial class OAudioPlayback
 		float MouseX = ImGui.GetMousePos().X;
 		EKidDrag HoverMode = MouseX < BarPos.X + Grab ? EKidDrag.TrimStart
 			: MouseX > BarPos.X + BarSize.X - Grab ? EKidDrag.TrimEnd
-			: EKidDrag.Move; // the middle does nothing, the main bar doesn't move
+			: EKidDrag.Move; // the middle plays from where it's clicked, the main bar doesn't move
 
 		if (JustPressed)
 		{
 			MainDragMode = HoverMode;
 			MainWasDragged = false;
+			MainPressMoved = false;
 			MainDragFrom0 = MainDragFrom = From;
 			MainDragTo0 = MainDragTo = To;
 			MainDragLength0 = Length;
@@ -542,14 +571,25 @@ internal partial class OAudioPlayback
 				ImGui.SetTooltip($"end {MainDragTo:F2}s");
 			}
 		}
-		else if (IsHovered && HoverMode != EKidDrag.Move)
+		else if (IsActive && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
 		{
-			ImGui.SetTooltip("drag to trim");
+			MainPressMoved = true; // dragged from the middle, so letting go doesn't play
+		}
+		else if (IsHovered)
+		{
+			ImGui.SetTooltip(HoverMode == EKidDrag.Move ? "click to play from here" : "drag to trim");
 		}
 
 		if (JustReleased && MainWasDragged)
 		{
 			SetTrimWindow(MainDragFrom, MainDragTo); // saved once, on release
+		}
+		else if (Clicked && MainDragMode == EKidDrag.Move && !MainPressMoved)
+		{
+			// a plain click in the middle plays the track, kids and all, from that point on its timeline (clicking
+			// while it plays jumps there); presses on the ends are for trimming, so they never play
+			double ClickedAt = (ImGui.GetMousePos().X - Origin.X) / PixelsPerSecond;
+			StartPlayback(TimeSpan.FromSeconds(Math.Clamp(ClickedAt, From, To)));
 		}
 
 		// draw it where it's being dragged to (or where the drag just left it)

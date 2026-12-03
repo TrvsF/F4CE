@@ -82,12 +82,15 @@ internal class Window : GameWindow
 
 	public static void OnClosed()
 	{
+		// nothing to save here any more, each saved playback is written to its own file when you click save
+
 		ImguiImplOpenGL3.Shutdown();
 		ImguiImplOpenTK4.Shutdown();
 	}
 
 	private static void DrawPlaybacks()
 	{
+		// each saved playback is a file in here: copy one out to move it to another machine, or drop one in
 		if (ImGui.Button("open saves folder"))
 		{
 			PlaybackManager.OpenSaveFolder();
@@ -95,14 +98,14 @@ internal class Window : GameWindow
 		ImGui.SameLine();
 		if (ImGui.Button("reload saves"))
 		{
-			PlaybackManager.LoadSavedPlaybacks();
+			PlaybackManager.LoadSavedPlaybacks(); // picks up files dropped in while F4CE is open
 		}
 
 		for (int PlaybackIndex = PlaybackManager.StoredPlaybacks.Count - 1; PlaybackIndex >= 0; --PlaybackIndex)
 		{
 			var LoadedPlayback = PlaybackManager.StoredPlaybacks[PlaybackIndex];
 			ImGui.PushID($"{LoadedPlayback.ImGuiD}");
-			if (ImGui.Button($"{LoadedPlayback} {LoadedPlayback.GetTotalDuration()}"))
+			if (ImGui.Button($"{LoadedPlayback} {LoadedPlayback.GetTotalDuration()}")) // its file name
 			{
 				if (LoadedPlayback.IsPlaying)
 				{
@@ -116,6 +119,8 @@ internal class Window : GameWindow
 			ImGui.SameLine();
 			if (ImGui.Button("open"))
 			{
+				// a fully separate copy (the copy constructor shares the settings), so changes made in the
+				// opened window can't touch the save
 				OAudioPlayback ChildClone = LoadedPlayback.Duplicate();
 				ChildClone.IsChild = true;
 				PlaybackManager.ActivePlaybacks.Add(ChildClone);
@@ -123,7 +128,7 @@ internal class Window : GameWindow
 			ImGui.SameLine();
 			if (ImGui.Button("delete"))
 			{
-				PlaybackManager.DeleteSavedPlayback(LoadedPlayback);
+				PlaybackManager.DeleteSavedPlayback(LoadedPlayback); // deletes its file too
 			}
 			ImGui.PopID();
 		}
